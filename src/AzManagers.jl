@@ -350,14 +350,18 @@ function delete_pending_down_vms()
     nothing
 end
 
-# sync server and client side views of the resources
-function scaleset_sync()
+"""
+    scaleset_sync(; force=false)
+
+Refresh cached scale-set capacities when cluster bookkeeping differs. Set `force=true` to query Azure even when the cached counts appear consistent; errors are logged and rethrown in forced mode.
+"""
+function scaleset_sync(; force::Bool=false)
     manager = azmanager()
     lock(manager.lock)
     try
         _pending_down = pending_down(manager)
         pending_down_count = isempty(_pending_down) ? 0 : mapreduce(length, +, values(_pending_down))
-        if nprocs()-1+pending_down_count != nworkers_provisioned()
+        if force || nprocs()-1+pending_down_count != nworkers_provisioned()
             @debug "client/server scaleset book-keeping mismatch, synching client to server."
             _scalesets = scalesets(manager)
             for scaleset in keys(_scalesets)
@@ -367,6 +371,7 @@ function scaleset_sync()
     catch e
         @error "scaleset syncing error"
         logerror(e, Logging.Debug)
+        force && rethrow()
     finally
         unlock(manager.lock)
     end
@@ -374,19 +379,22 @@ end
 
 function prune_cluster()
     manager = azmanager()
+    _scalesets = scalesets(manager)
 
     # list of workers registered with Distributed.jl
     wrkrs = Dict{Int,Dict}()
     for (pid,wrkr) in Distributed.map_pid_wrkr
         if pid != 1 && isdefined(wrkr, :id) && isdefined(wrkr, :config) && isa(wrkr, Distributed.Worker)
-            if isdefined(wrkr.config, :userdata) && isa(wrkr.config.userdata, Dict)
-                wrkrs[pid] = wrkr.config.userdata
+            if isdefined(wrkr.config, :userdata) && isa(wrkr.config.userdata, AbstractDict)
+                userdata = wrkr.config.userdata
+                scaleset = ScaleSet(get(userdata, "subscriptionid", ""), get(userdata, "resourcegroup", ""), get(userdata, "scalesetname", ""))
+                haskey(_scalesets, scaleset) || continue
+                wrkrs[pid] = Dict(userdata)
             end
         end
     end
 
     # remove from list workers that have a corresponding scale-set vm instance.  What remains can be deleted from the cluster.
-    _scalesets = scalesets(manager)
     for scaleset in keys(_scalesets)
         vms = list_scaleset_vms(manager, scaleset)
 
@@ -425,10 +433,12 @@ function prune_cluster()
 
     # remove workers that do not have a corresponding scale-set vm instance
     for pid in keys(wrkrs)
+        worker = get(Distributed.map_pid_wrkr, pid, nothing)
+        worker === nothing && continue
         @info "Removing worker $pid from the Julia cluster since it is no longer in the scaleset." wrkrs[pid]
         # We can't use rmprocs here since the worker process is gone.  The worker process would usually do the
         # following two lines (see the Distributed.message_handler_loop function)
-        Distributed.set_worker_state(Distributed.map_pid_wrkr[pid], Distributed.W_TERMINATED)
+        Distributed.set_worker_state(worker, Distributed.W_TERMINATED)
         Distributed.deregister_worker(pid)
     end
 end
